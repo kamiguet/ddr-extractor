@@ -139,8 +139,18 @@ def _call_api(
 def _parse_json(text: str) -> Any:
     """
     Extract a JSON object/array from an API response.
+    Strips markdown code fences and trailing garbage before parsing.
     """
-    clean = re.sub(r"http://googleusercontent.com/immersive_entry_chip/0")
+    # Remove ```json ... ``` fences
+    clean = re.sub(r"```(?:json)?\s*", "", text).strip()
+    # Find the first { or [ and last } or ]
+    m = re.search(r"(\{.*\}|\[.*\])", clean, re.DOTALL)
+    if m:
+        clean = m.group(1)
+    try:
+        return json.loads(clean)
+    except json.JSONDecodeError:
+        return {}
 
 def _ev_api(page: int, raw: str, conf: float = 0.80) -> EvidenceSpan:
     return EvidenceSpan(
