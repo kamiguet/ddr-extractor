@@ -437,7 +437,7 @@ class MudChemicalEntry(BaseModel):
     units: Optional[str] = Field(None, description="Unit of measure, e.g. TONNE")
     received: Optional[float] = Field(None, ge=0, description="Quantity received on location")
     used: Optional[float] = Field(None, ge=0, description="Quantity used today")
-    on_location: Optional[float] = Field(None, ge=0, description="Remaining on location")
+    on_location: Optional[float] = Field(None, description="Remaining on location (can be negative = deficit)")
 
     evidence: Optional[EvidenceSpan] = None
 
@@ -472,6 +472,25 @@ class PumpData(BaseModel):
 # ---------------------------------------------------------------------------
 # 10. Fuel & Water
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# 10a. Well Location
+# ---------------------------------------------------------------------------
+
+class WellLocation(BaseModel):
+    """Geographic and datum info from the WELL & LOCATION block."""
+    area: Optional[str] = Field(None, description="Area name, e.g. GUELMA")
+    block_no: Optional[str] = Field(None, description="Block number, e.g. 127a")
+    direction: Optional[str] = Field(None, description="Cardinal direction, e.g. NORD")
+    basin: Optional[str] = Field(None, description="Basin name, e.g. ATLAS/SUD EST CONSTANTINOIS")
+    fm_target: Optional[str] = Field(None, description="Formation target, e.g. TURONIAN")
+    deviated: Optional[bool] = Field(None, description="True if well is deviated")
+    perm_datum: Optional[str] = Field(None, description="Permanent datum, e.g. KELLY BUSHING")
+    elevation_m: Optional[float] = Field(None, description="Elevation (m)")
+    kb_to_gl_m: Optional[float] = Field(None, description="KB to ground level (m)")
+
+    evidence: Optional[EvidenceSpan] = None
+
 
 class FuelWaterData(BaseModel):
     fuel_daily_L: Optional[float] = Field(None, ge=0, description="Daily fuel consumption (L)")
@@ -641,6 +660,7 @@ class DDRReport(BaseModel):
     mud_chemicals: list[MudChemicalEntry] = Field(default_factory=list)
     pumps: list[PumpData] = Field(default_factory=list)
     fuel_water: Optional[FuelWaterData] = None
+    well_location: Optional["WellLocation"] = None
     mud_volumes: Optional[MudVolumes] = None
     string_weight_torque: Optional[StringWeightTorque] = None
     surveys: list[SurveyStation] = Field(default_factory=list)
@@ -661,32 +681,32 @@ class DDRReport(BaseModel):
     def check_npt_consistency(self) -> "DDRReport":
         """
         VERIFICATION AGENT — NPT Consistency Check.
-        Rule: header.day_drl_npt_hr must match time_log.npt_total_hr (±0.1 hr).
+        Rule: header.day_drl_npt_hr should match time_log.npt_total_hr (±0.5 hr).
+        A mismatch is a WARNING (not an error) because the header NPT is often
+        filled manually and may differ from the computed time-log NPT.
         """
         h_npt = self.header.day_drl_npt_hr if self.header else None
         tl_npt = self.time_log.npt_total_hr if self.time_log else None
         if h_npt is not None and tl_npt is not None:
-            if abs(h_npt - tl_npt) > 0.1:
+            if abs(h_npt - tl_npt) > 0.5:
                 warning = ValidationWarning(
                     field_path="header.day_drl_npt_hr vs time_log.npt_total_hr",
                     rule="NPT_CONSISTENCY",
                     expected=str(h_npt),
                     actual=str(tl_npt),
                     message=(
-                        f"Header NPT ({h_npt} hr) ≠ Time Log NPT ({tl_npt} hr). "
-                        "Flag for human review."
+                        f"Header NPT ({h_npt} hr) ≠ Time Log computed NPT ({tl_npt} hr). "
+                        "Header may reflect drilling-only NPT; time log includes all non-P codes."
                     ),
                 )
                 if self.validation is None:
                     object.__setattr__(
                         self,
                         "validation",
-                        ValidationReport(is_valid=False, errors=[warning], human_review_required=True),
+                        ValidationReport(is_valid=True, warnings=[warning], human_review_required=False),
                     )
                 else:
-                    self.validation.errors.append(warning)
-                    object.__setattr__(self.validation, "is_valid", False)
-                    object.__setattr__(self.validation, "human_review_required", True)
+                    self.validation.warnings.append(warning)
         return self
 
     @model_validator(mode="after")
