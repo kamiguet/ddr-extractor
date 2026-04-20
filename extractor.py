@@ -117,6 +117,7 @@ from config import (
     TimeLogEntry,
     ValidationReport,
     ValidationWarning,
+    WellLocation,
 )
 
 
@@ -125,12 +126,28 @@ from config import (
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _num(s: str) -> Optional[float]:
-    """Parse a European-formatted number string → float, e.g. '168,00' → 168.0."""
+    """Parse a European-formatted number string → float.
+    Handles:
+      '168,00'    → 168.0   (European decimal comma)
+      '1 246,98'  → 1246.98 (French space-thousands separator)
+      '1 100'     → 1100.0  (space-thousands, integer)
+      '-21,250'   → -21.25  (negative European)
+      '168.00'    → 168.0   (standard decimal)
+    """
     if not s:
         return None
-    s = s.strip().replace("\xa0", "").replace(" ", "").replace(",", ".")
+    s = s.strip().replace("\xa0", "")
+    # Preserve leading minus sign
+    negative = s.startswith("-")
+    s_work = s.lstrip("-").replace(" ", "").replace(",", ".")
     try:
-        return float(s)
+        val = float(s_work)
+        return -val if negative else val
+    except ValueError:
+        pass
+    s2 = s.replace(",", ".")
+    try:
+        return float(s2)
     except ValueError:
         return None
 
@@ -317,29 +334,115 @@ class _SectionExtractor:
         Falls back to filename parsing when OCR/regex cannot find well or date.
         """
 
-        # ── Detect template: flat-line (2014 style) vs multi-line (2021 style) ──────
-        # Flat-line: all header fields on ONE data line after the label row
-        # e.g. "TRA1 29/12/2014 47 96,50 48,00 837,00 m 835,56 m CENOMANO-TURONIEN @ 11,0 m 37,00 m 21,35 hr"
+        # ── Detect document type — Move Report has different structure ──────────
+        _is_move_report = bool(re.search(r"Daily\s+Move\s+Report", p1, re.IGNORECASE))
+        if _is_move_report:
+            # Move report: extract what we can from the simpler header
+            well = report_date = day_num = rig = supervisor = superintendent = None
+            field = afe_kd = daily_kd = cum_kd = acc_free = objective = None
+            tmd = tvd = formation = form_depth = progress = rot = None
+            m_mv = re.search(
+                r"(TRA\d[\w\s]*?)\s+(\d{2}/\d{2}/\d{4})\s+(\d+M?)\s+(TP\s*\d+)",
+                p1, re.IGNORECASE
+            )
+            if m_mv:
+                well = m_mv.group(1).strip()
+                report_date = m_mv.group(2)
+                day_num_raw = m_mv.group(3).replace("M","")
+                day_num = int(day_num_raw) if day_num_raw.isdigit() else None
+                rig = m_mv.group(4).strip()
+            m_mv2 = re.search(
+                r"^([\w,\.\s/]+?)\s+(KHM\d|\w{3,6}\d?)\s+(\d+)\s+days\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)",
+                p1, re.MULTILINE
+            )
+            if m_mv2:
+                parts = m_mv2.group(1).strip().split("/")
+                supervisor = parts[0].strip() if parts else None
+                superintendent = parts[1].strip() if len(parts) > 1 else None
+                acc_free = int(m_mv2.group(3))
+                afe_kd = int(m_mv2.group(4)) * 1000 + int(m_mv2.group(5))
+                daily_kd = int(m_mv2.group(6)) * 1000 + int(m_mv2.group(7))
+            m_field_mv = re.search(r"FIELD\s+NAME\s*:.*?(\w[\w\s]+?)(?:\s+DIST|\s*/)", p1, re.IGNORECASE)
+            field = m_field_mv.group(1).strip() if m_field_mv else None
+            m_inc = _first(r"ACCIDENT\s*/\s*INCIDENT\s+TOPICS\s*:\s*\n(.+?)\n", p1)
+            incident = m_inc.group(1).strip() if m_inc else None
+            if not well and source_path:
+                fb = _header_from_filename(source_path)
+                well = fb.get("well") or source_path.stem
+                report_date = report_date or fb.get("date_str")
+                rig = rig or fb.get("rig") or "UNKNOWN"
+            return HeaderMetadata(
+                well_name=well or source_path.stem,
+                report_date=report_date or "1900-01-01",
+                day_number=day_num,
+                rig_name=rig or "UNKNOWN",
+                field_name=field,
+                supervisor=supervisor,
+                superintendent=superintendent,
+                afe_kd=afe_kd,
+                daily_cost_kd=daily_kd,
+                cumulative_cost_kd=cum_kd,
+                acc_free_days=acc_free,
+                incident_topics=incident,
+                evidence=_ev(page, f"MoveReport Well={well} Date={report_date}", 0.80),
+            )
+
+        # ── Detect template: flat-line (2014/2015 style) vs multi-line (2021 style) ──
+        # Flat-line: all header fields on ONE data line after the label row.
+        # TMD/TVD may contain space-thousands: "2 257,00 m" or "1 694,00 m"
+        # DFS and TMD may be fused when no space: "290,002 257,00 m" → handle with flexible sep
         _flat = _first(
             r"WELL\s*&\s*SIDETRACK\s*:.*?ROT:\s*\n"
-            r"([\w][\w\-]+)\s+(\d{2}/\d{2}/\d{4})\s+(\d+)"
-            r"\s+[\d,]+\s+[\d,]+\s+([\d,]+)\s*m\s+([\d,]+)\s*m"
-            r"\s+([\w][\w\s\-]+?)\s*@\s*([\d,]+)\s*m\s+([\d,]+)\s*m\s+([\d,]+)\s*hr",
+            r"([\w][\w\-]+(?:\s+ST\d+)?)\s+"        # well name (+ optional ST1/ST2)
+            r"(\d{2}/\d{2}/\d{4})\s+"               # date
+            r"(\d+)\s+"                              # day number
+            r"[\d,]+\s+"                             # DOP (skip)
+            r"[\d,]+\s+"                             # DFS (skip)  ← was fusing with TMD
+            r"([\d][\d\s,]*?)\s*m\s+"               # TMD (space-thousands safe)
+            r"([\d][\d\s,]*?)\s*m"                  # TVD
+            r"(?:\s+([\w/][\w\s\-/]+?)\s*@\s*([\d][\d\s,]*?)\s*m)?"  # formation @ depth
+            r"(?:\s+([\d][\d\s,]*?)\s*m)?"          # progress
+            r"(?:\s+([\d][\d\s,]*?)\s*hr)?",        # ROT
             p1, re.DOTALL
         )
         _is_flat = _flat is not None
 
-        # ── Well, date, day ─────────────────────────────────────────────────────
+        # ── Well, date, day, depths via split-on-m strategy ──────────────────────
         if _is_flat:
             well        = _flat.group(1).strip()
             report_date = _flat.group(2)
             day_num     = int(_flat.group(3))
-            tmd         = _num(_flat.group(4))
-            tvd         = _num(_flat.group(5))
-            formation   = _flat.group(6).strip()
-            form_depth  = _num(_flat.group(7))
-            progress    = _num(_flat.group(8))
-            rot         = _num(_flat.group(9))
+
+            # Extract depths by splitting the values line on ' m ' boundaries.
+            # This handles DFS/TMD fusion like '290,002 257,00 m' correctly.
+            _vline_raw = p1.split("\n")[4] if len(p1.split("\n")) > 4 else ""
+            _parts = re.split(r"\s+m(?=\s|$)", _vline_raw)
+
+            def _last_num_in(s: str) -> Optional[float]:
+                m = re.search(r"(\d{1,2}\s\d{3}[,\.]\d+|\d+[,\.]\d+|\d{3,4})\s*$", s.strip())
+                return _num(m.group(1)) if m else None
+
+            def _first_num_in(s: str) -> Optional[float]:
+                m = re.search(r"^\s*(\d{1,2}\s\d{3}[,\.]\d+|\d+[,\.]\d+|\d+)", s.strip())
+                return _num(m.group(1)) if m else None
+
+            tmd = _last_num_in(_parts[0]) if _parts else None
+            tvd = _first_num_in(_parts[1]) if len(_parts) > 1 else None
+
+            # Formation depth: after '@' in parts[2]
+            form_depth = None
+            formation  = None
+            if len(_parts) > 2:
+                m_at = re.search(r"@\s*([\d][\d\s,]*)", _parts[2])
+                if m_at:
+                    form_depth = _num(m_at.group(1))
+                m_form = re.search(r"([A-Z]{4,}[\w\s\-/]+?)\s*@", _parts[2])
+                if m_form:
+                    formation = m_form.group(1).strip()
+
+            progress = _first_num_in(_parts[3]) if len(_parts) > 3 else None
+            m_rot = re.search(r"([\d,]+)\s+hr", _vline_raw)
+            rot = _num(m_rot.group(1)) if m_rot else None
         else:
             # Multi-line layout (2021+)
             m_id = _first(
@@ -392,28 +495,46 @@ class _SectionExtractor:
             # Flat template: all on one line after label row
             # "MS,BOUHABILA / R. AISSI TP 180 NORD CONSTANTINOIS 223 days 958 159 2 946 186 128 EXPLORATORY"
             m_vline = _first(
-                r"SUPERVISOR/SUPERINTENDENT.*?WELL OBJECTIVE:\s*\n(.+)\n", p1, re.DOTALL
+                r"SUPERVISOR/SUPERINTENDENT.*?WELL OBJECTIVE:\s*\n([^\n]+)", p1
             )
             if m_vline:
                 vraw = m_vline.group(1).strip()
                 # Extract: supervisor/super | rig | field | acc_free | AFE(2 nums) | DAILY(2 nums) | CUM(2 nums) | objective
                 m_v = re.match(
                     r"^(.*?)\s+(TP\s*\d+)\s+([\w\s]+?)\s+(\d+)\s+days\s+"
-                    r"(\d+)\s+(\d+)\s+"       # AFE = n1*1000+n2
-                    r"(\d+)\s+(\d+)\s+(\d+)\s+"  # DAILY=n3*1000+n4, CUM partial
-                    r"(\d+)\s+([\w\s]+?)\s*$",    # CUM partial + objective
+                    r"(\d+)\s+(\d+)\s+"          # AFE = n1*1000+n2
+                    r"(\d+)\s+(\d+)\s+"          # DAILY = n3*1000+n4
+                    r"(\d+)\s+(\d+)\s+"          # CUM = n5*1000+n6
+                    r"([\w\s]+?)\s*$",            # objective
                     vraw
                 )
+                if not m_v:
+                    # Try variant where DFS and DAILY are fused (no extra space)
+                    m_v = re.match(
+                        r"^(.*?)\s+(TP\s*\d+)\s+([\w\s]+?)\s+(\d+)\s+days\s+"
+                        r"(\d+)\s+(\d+)\s+"
+                        r"(\d+)\s+(\d+)\s+"
+                        r"(\d+)\s+(\d+)\s*"
+                        r"(EXPLORATORY|DEVELOPMENT|APPRAISAL)?\s*$",
+                        vraw, re.IGNORECASE
+                    )
                 if m_v:
                     name_raw = m_v.group(1).strip()
-                    if "/" in name_raw:
-                        parts = [x.strip() for x in name_raw.split("/")]
-                        supervisor, superintendent = parts[0], parts[1] if len(parts) > 1 else None
+                    # Split on ' / ' (with spaces) to avoid splitting on slashes in names
+                    if " / " in name_raw:
+                        parts = [x.strip() for x in name_raw.split(" / ", 1)]
+                        supervisor = parts[0].strip()
+                        superintendent = parts[1].strip() if len(parts) > 1 else None
+                    elif "/" in name_raw:
+                        parts = [x.strip() for x in name_raw.split("/", 1)]
+                        supervisor = parts[0].strip()
+                        superintendent = parts[1].strip() if len(parts) > 1 else None
                     else:
                         supervisor = name_raw
                     field_raw = m_v.group(3).strip()
-                    # Field is the geographic area token — filter out common non-field words
-                    field = field_raw if field_raw not in ("NORD","SUD","EST","OUEST") else None
+                    # Field is the geographic area — only filter single generic direction words
+                    _single_dirs = {"NORD", "SUD", "EST", "OUEST"}
+                    field = field_raw if field_raw not in _single_dirs else None
                     acc_free   = int(m_v.group(4))
                     afe_kd     = int(m_v.group(5)) * 1000 + int(m_v.group(6))
                     daily_kd   = int(m_v.group(7)) * 1000 + int(m_v.group(8))
@@ -428,13 +549,19 @@ class _SectionExtractor:
                         supervisor, superintendent = parts[0], parts[1] if len(parts) > 1 else None
                     m_acc2 = re.search(r"(\d+)\s+days", first_line)
                     acc_free = int(m_acc2.group(1)) if m_acc2 else None
-                    # Extract 6 cost nums appearing after "days" on first line
+                    # Extract cost nums after "days": pairs of ints form AFE, DAILY, CUM
+                    # e.g. "958 159 2 946 298 005 EXPLORATORY"
                     after_days = first_line[m_acc2.end():] if m_acc2 else first_line
                     cost_nums = re.findall(r"\d+", after_days)
                     if len(cost_nums) >= 6:
-                        afe_kd   = int(cost_nums[0]) * 1000 + int(cost_nums[1])
-                        daily_kd = int(cost_nums[2]) * 1000 + int(cost_nums[3])
-                        cum_kd   = int(cost_nums[4]) * 1000 + int(cost_nums[5])
+                        # Each cost is 3-digit prefix + 3-digit suffix (space-separated)
+                        # e.g. 958 159 → 958159, 2 946 → 2946, 298 005 → 298005
+                        def _pair(a, b):
+                            # if first part is < 4 digits, it's a true thousands prefix
+                            return int(a) * 1000 + int(b) if len(a) <= 3 else int(a + b)
+                        afe_kd   = _pair(cost_nums[0], cost_nums[1])
+                        daily_kd = _pair(cost_nums[2], cost_nums[3])
+                        cum_kd   = _pair(cost_nums[4], cost_nums[5])
                     objective_m = re.search(r"\b(EXPLORATORY|DEVELOPMENT|APPRAISAL)\b", first_line, re.IGNORECASE)
                     objective = objective_m.group(1).capitalize() if objective_m else None
                     # Field: token between rig and acc_free days
@@ -482,21 +609,47 @@ class _SectionExtractor:
 
         # ── BOP test date ───────────────────────────────────────────────────────
         bop_date = None
-        m_bop = _first(r"L\.\s*BOP\s*TEST\s*:.*?(\d{2}/\d{2}/\d{4})", p1, re.DOTALL)
-        if m_bop:
-            try:
-                bop_date = datetime.strptime(m_bop.group(1).strip(), "%d/%m/%Y").date()
-            except ValueError:
-                pass
-
-        # ── Safety meeting date ─────────────────────────────────────────────────
         safe_date = None
-        m_safe = _first(r"L\.SAFETY\s+MEETG\s*:.*?(\d{2}/\d{2}/\d{4})", p1, re.DOTALL)
-        if m_safe:
-            try:
-                safe_date = datetime.strptime(m_safe.group(1).strip(), "%d/%m/%Y").date()
-            except ValueError:
-                pass
+        # Labels are on one line, values on the next — find both together
+        for idx_l, _line in enumerate(p1.split("\n")):
+            if re.search(r"L\.BOP\s+TEST", _line, re.IGNORECASE) or \
+               re.search(r"L\.SAFETY\s+MEETG", _line, re.IGNORECASE):
+                # Labels line found — values are on this line or next
+                lines_local = p1.split("\n")
+                # Check if date is on same line
+                dates_same = re.findall(r"\d{2}/\d{2}/\d{4}", _line)
+                # Check next line too
+                next_line = lines_local[idx_l + 1] if idx_l + 1 < len(lines_local) else ""
+                dates_next = re.findall(r"\d{2}/\d{2}/\d{4}", next_line)
+                all_dates = dates_same + dates_next
+
+                # BOP TEST comes before SAFETY MEETG on the label line
+                bop_pos  = _line.find("BOP TEST") if "BOP TEST" in _line else _line.find("BOP")
+                safe_pos = _line.find("SAFETY")
+
+                if all_dates:
+                    # Assign first date to BOP, second (or same) to safety meeting
+                    try:
+                        bop_date = datetime.strptime(all_dates[0], "%d/%m/%Y").date()
+                    except ValueError:
+                        pass
+                    try:
+                        safe_date = datetime.strptime(
+                            all_dates[1] if len(all_dates) > 1 else all_dates[0],
+                            "%d/%m/%Y"
+                        ).date()
+                    except ValueError:
+                        pass
+                break
+
+        # Fallback: search whole page with DOTALL for BOP date only
+        if not bop_date:
+            m_bop = _first(r"L\.\s*BOP\s*TEST\s*:.*?(\d{2}/\d{2}/\d{4})", p1, re.DOTALL)
+            if m_bop:
+                try:
+                    bop_date = datetime.strptime(m_bop.group(1).strip(), "%d/%m/%Y").date()
+                except ValueError:
+                    pass
 
         # ── NPT — handles both "DAY DRL NPT:" (2021) and "DAILY NPT:" (2014) ───
         m_npt = _first(r"(?:DAY(?:\s+DRL)?\s+NPT|DAILY\s+NPT)\s*:.*?([\d,]+)\s*hr", p1, re.DOTALL)
@@ -558,17 +711,116 @@ class _SectionExtractor:
     @staticmethod
     def bit_data(p1: str, page: int = 1) -> Optional[BitData]:
         """
-        The DDR value column is interleaved with label column as individual lines.
-        We anchor on the 6-7 digit serial number and read relative line offsets.
-        Confirmed layout (from real file):
-          serial-6 = bit_no,  serial-5 = run,   serial-4 = size,
-          serial-3 = mfg,     serial-2 = type,  serial-1 = iadc,
-          serial+0 = serial,  serial+2 = jets,  serial+3 = tfa,
-          serial+4 = depth_in, serial+7 = cum_prog, serial+8 = cum_hrs,
-          serial+9 = cum_rop, serial+10 = wob, serial+11 = rpm, serial+12 = hsi
+        Extract bit data. Handles two layouts:
+        - 2021 style: one value per line, anchored by serial number
+        - 2014 style: label + two values on same line (two bit runs side by side)
         """
         lines = p1.split("\n")
 
+        def label_val(label: str, text: str, idx: int = 0) -> Optional[str]:
+            """Find label in text, return first value token(s) after it on the same line.
+            Uses a tight match: captures up to two space-separated tokens that look like
+            data values (alphanumeric, commas, slashes, X for jet sizes)."""
+            m = re.search(
+                label + r"[^:\n]*?(?:\([^)]+\))?\s+"
+                        r"([\dA-Z][\w,./X\*-]*)(?:\s+([\dA-Z][\w,./X\*-]*))?",
+                text, re.IGNORECASE
+            )
+            if not m:
+                return None
+            grps = [g for g in m.groups() if g]
+            return grps[idx] if idx < len(grps) else grps[-1] if grps else None
+
+        def jets_val(text: str) -> Optional[str]:
+            """Extract jet specification like 1X16,3X18 from BIT JETS line.
+            Takes only the first match to avoid duplicating two-run columns."""
+            m = re.search(r"BIT\s+JETS[^:\n]*?\s+(\d+X\d+(?:[,\s]+\d+X\d+)*)", text, re.IGNORECASE)
+            if not m:
+                return None
+            raw = m.group(1)
+            # Collapse spaces within jet spec, then deduplicate if two runs printed side by side
+            raw = re.sub(r"\s+", "", raw)
+            # If the pattern repeats (e.g. "1X16,3X181X16,3X18"), take only first occurrence
+            half = len(raw) // 2
+            if half > 3 and raw[:half] == raw[half:]:
+                raw = raw[:half]
+            return raw
+
+        # ── 2014 inline style ─────────────────────────────────────────────────
+        # Check if BIT DATA and BHA are on the same lines (three-column page layout)
+        if re.search(r"BIT\s+DATA\s+LAST\s+BHA", p1, re.IGNORECASE):
+            bit_no_raw   = label_val(r"BIT\s+No\./Re-Run", p1, 0)
+            run_raw      = label_val(r"BIT\s+RUN\s+No\.",  p1, 0)
+            size_raw     = label_val(r"BIT\s+SIZE",        p1, 0)
+            mfg          = label_val(r"BIT\s+MANUFACTURE", p1, 0)
+            btype        = label_val(r"BIT\s+TYPE",        p1, 0)
+            iadc         = label_val(r"BIT\s+IADC\s+CODE", p1, 0)
+            serial       = label_val(r"BIT\s+SERIAL\s+No\.", p1, 0)
+            jets_raw     = jets_val(p1)
+            tfa_raw      = label_val(r"BIT\s+TFA",         p1, 0)
+            # depth_in: find line and extract full space-thousands number
+            din_raw = None
+            for _ln in p1.split("\n"):
+                if re.search(r"BIT\s+DEPTH\s+IN", _ln, re.IGNORECASE):
+                    # Extract the first plausible depth: handles '2 010,0' or '688,0'
+                    m_di = re.search(r"BIT\s+DEPTH\s+IN[^:\n]*?\s+(\d{1,2}\s\d{3}[,\.]\d+|\d+[,\.]\d+|\d{3,4})", _ln, re.IGNORECASE)
+                    if m_di:
+                        din_raw = m_di.group(1)
+                    break
+            # depth_out: specifically find "BIT DEPTH OUT (m)" line and take first number >10
+            dout_raw = None
+            for line in p1.split("\n"):
+                if re.search(r"BIT\s+DEPTH\s+OUT", line, re.IGNORECASE):
+                    nums = re.findall(r"[\d,]+", line)
+                    for n in nums:
+                        v = _num(n)
+                        if v is not None and v > 10:   # depth in m, not OD in inches
+                            dout_raw = n
+                            break
+                    break
+            cprog        = label_val(r"CUM\s+PROGRESS",    p1, 0)
+            chrs         = label_val(r"CUM\s+HOURS",       p1, 0)
+            crop         = label_val(r"CUM\s+ROP",         p1, 0)
+            wob_raw      = label_val(r"WOB\s*\(",          p1, 0)
+            rpm_raw      = label_val(r"RPM\s*\(",          p1, 0)
+            hsi_raw      = label_val(r"BIT\s+HSI",         p1, 0)
+            iodl         = label_val(r"BIT\s+COND\s*\(IODL\)", p1, 0)
+
+            wob_min = wob_max = rpm_min = rpm_max = None
+            if wob_raw and "/" in wob_raw:
+                parts = wob_raw.split("/")
+                wob_min = _num(parts[0])
+                wob_max = _num(parts[1]) if len(parts) > 1 else None
+            if rpm_raw and "/" in rpm_raw:
+                parts = rpm_raw.split("/")
+                rpm_min = int(_num(parts[0])) if _num(parts[0]) else None
+                rpm_max = int(_num(parts[1])) if len(parts) > 1 and _num(parts[1]) else None
+
+            if size_raw or serial:
+                return BitData(
+                    bit_number=bit_no_raw,
+                    bit_run_number=int(run_raw) if run_raw and run_raw.isdigit() else None,
+                    bit_size_in=_num(size_raw),
+                    manufacturer=mfg,
+                    bit_type=btype,
+                    iadc_code=iadc,
+                    serial_number=serial,
+                    jets=jets_raw,
+                    tfa_in2=_num(tfa_raw),
+                    depth_in_m=_num(din_raw),
+                    depth_out_m=_num(dout_raw),
+                    cum_progress_m=_num(cprog),
+                    cum_hours=_num(chrs),
+                    cum_rop_woc_m_hr=_num(crop),
+                    wob_min_tonne=wob_min,
+                    wob_max_tonne=wob_max,
+                    rpm_min=rpm_min,
+                    rpm_max=rpm_max,
+                    hsi_hp_in2=_num(hsi_raw),
+                    evidence=_ev(page, f"SIZE={size_raw} MFG={mfg} SN={serial}", 0.91),
+                )
+
+        # ── 2021 single-value-per-line style ──────────────────────────────────
         serial_line_idx = None
         for i, line in enumerate(lines):
             stripped = line.strip()
@@ -599,7 +851,6 @@ class _SectionExtractor:
         rpm_raw  = rel(+11)
         hsi_raw  = rel(+12)
 
-        # Depth out: line after "BIT DEPTH OUT" label
         depth_out_raw = None
         for i, line in enumerate(lines):
             if re.search(r"BIT\s+DEPTH\s+OUT", line, re.IGNORECASE):
@@ -645,16 +896,67 @@ class _SectionExtractor:
     @staticmethod
     def bha(p1: str, page: int = 1) -> Optional[BHATable]:
         """
-        BHA values appear in four parallel single-value columns.
-        Confirmed layout:
-          Lines after "DRILLING BHA" + total: OD col, then TOOL col, then JTS col, then LENGTH col.
-          ODs:    8,000 / 9,500 x5 / 12,188 x3 / 12,250
-          TOOLs:  DC / XO / SDC / IBS / SDC / IBS / PC / NBS / PDC
-          JTS:    16 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1
-          LENGTHs: 137,00 / 1,00 / 9,13 / 1,99 / 8,92 / 1,74 / 6,13 / 1,77 / 0,36
+        BHA values appear in two layouts:
+        - 2014 style: OD TOOL JTS LENGTH inline on bit-data lines (3-column page)
+        - 2021 style: four separate parallel columns after "DRILLING BHA" header
         """
-        lines = p1.split("\n")
+        TOOL_NAMES = {"DC","XO","SDC","IBS","PC","NBS","PDC","SS","MWD",
+                      "LWD","JAR","MOTOR","TURBINE","FLEX","HO","NMDC","BIT","BS"}
 
+        # ── 2014 inline style ─────────────────────────────────────────────────
+        # Layout: "8,500  DC  4  36,00" all on same line as bit data
+        if re.search(r"BIT\s+DATA\s+LAST\s+BHA", p1, re.IGNORECASE):
+            # Total BHA length is on the line with "TOTAL BHA LENGTH"
+            m_tot = re.search(r"TOTAL\s+BHA\s+LENGTH.*?([\d,]+)", p1, re.IGNORECASE)
+            total_raw = _num(m_tot.group(1)) if m_tot else None
+
+            # BHA name
+            m_name = re.search(r"NAME:\s*(BHA\s*[\d\"]+)", p1, re.IGNORECASE)
+
+            # Parse inline rows: each line that has OD  TOOL  JTS  LENGTH pattern
+            BHA_INLINE = re.compile(
+                r"([\d,]+)\s+"          # OD in inches
+                r"(DC|XO|SDC|IBS|PC|NBS|PDC|SS|MWD|LWD|JAR|MOTOR|TURBINE|BS|BIT|NMDC|HO)\s+"
+                r"(\d+)\s+"             # JTS quantity
+                r"([\d,]+)",            # length in m
+                re.IGNORECASE
+            )
+            components: list[BHAComponent] = []
+            seen_positions: set = set()
+            for m in BHA_INLINE.finditer(p1):
+                od  = _num(m.group(1))
+                tool = m.group(2).upper()
+                qty  = int(m.group(3))
+                leng = _num(m.group(4))
+                key  = (od, tool, qty, leng)
+                if key in seen_positions:
+                    continue
+                seen_positions.add(key)
+                components.append(BHAComponent(
+                    position=len(components) + 1,
+                    tool_type=tool,
+                    od_in=od,
+                    quantity=qty,
+                    length_m=leng,
+                ))
+
+            if components:
+                has_shock = bool(re.search(r"SHOCK\s+SUB", p1, re.IGNORECASE))
+                has_jar   = bool(re.search(r"\bJAR\b", p1, re.IGNORECASE))
+                has_motor = bool(re.search(r"\bMOTOR\b", p1, re.IGNORECASE))
+                has_turb  = bool(re.search(r"\bTURBINE\b", p1, re.IGNORECASE))
+                return BHATable(
+                    components=components,
+                    total_bha_length_m=total_raw,
+                    shock_sub_present=has_shock,
+                    jar_present=has_jar,
+                    motor_present=has_motor,
+                    turbine_present=has_turb,
+                    evidence=_ev(page, f"{len(components)} BHA components total={total_raw}m", 0.87),
+                )
+
+        # ── 2021 parallel-column style ────────────────────────────────────────
+        lines = p1.split("\n")
         bha_start = None
         for i, line in enumerate(lines):
             if re.search(r"DRILLING\s+BHA", line, re.IGNORECASE):
@@ -663,7 +965,6 @@ class _SectionExtractor:
         if bha_start is None:
             return None
 
-        # Total BHA length is right after the anchor
         total_raw = None
         for line in lines[bha_start + 1: bha_start + 3]:
             n = _num(line.strip())
@@ -671,15 +972,11 @@ class _SectionExtractor:
                 total_raw = n
                 break
 
-        TOOL_NAMES = {"DC","XO","SDC","IBS","PC","NBS","PDC","SS","MWD",
-                      "LWD","JAR","MOTOR","TURBINE","FLEX","HO","NMDC","BIT"}
-
         od_vals: list[float]  = []
         tool_vals: list[str]  = []
         jts_vals: list[int]   = []
         len_vals: list[float] = []
 
-        # Scan 60 lines from anchor
         window = lines[bha_start + 1: bha_start + 65]
         for raw_line in window:
             s = raw_line.strip()
@@ -689,17 +986,16 @@ class _SectionExtractor:
                 n = _num(s)
                 if n is None:
                     continue
-                if 5.0 < n < 30.0:          # OD in inches
+                if 5.0 < n < 30.0:
                     od_vals.append(n)
-                elif 0.1 < n < 250.0:       # length in m (or large JTS like 16)
-                    # Disambiguate: if integer and <= 30, likely JTS
+                elif 0.1 < n < 250.0:
                     if n == int(n) and n <= 30 and len(jts_vals) < len(tool_vals):
                         jts_vals.append(int(n))
                     else:
                         len_vals.append(n)
 
         n_comp = len(tool_vals)
-        components: list[BHAComponent] = []
+        components = []
         for pos in range(n_comp):
             components.append(BHAComponent(
                 position=pos + 1,
@@ -734,12 +1030,14 @@ class _SectionExtractor:
         """
         # Determine mud type from TYPE 1/TYPE 2 lines
         mud_type = MudType.UNKNOWN
-        if _first(r"OBM", p1):
+        if _first(r"\bOBM\b", p1):
             mud_type = MudType.OBM
-        elif _first(r"WBM", p1):
+        elif _first(r"\bWBM\b", p1):
             mud_type = MudType.WBM
-        elif _first(r"SBM", p1):
+        elif _first(r"\bSBM\b", p1):
             mud_type = MudType.SBM
+        elif _first(r"\bWATER\b", p1):
+            mud_type = MudType.WBM   # "WATER" variant = WBM
 
         # Check time
         m_time = _first(r"OBM\s+([\d:]+/(?:OUT|IN))", p1)
@@ -748,12 +1046,14 @@ class _SectionExtractor:
         check_time = m_time.group(1) if m_time else None
 
         def numval(label: str) -> Optional[float]:
-            """Extract the numeric value following a mud-check label."""
+            """Extract the numeric value following a mud-check label, handling space-thousands."""
             m = _first(
-                label + r"\s*(?:\([^)]+\))?\s*([\d,./]+)",
+                label + r"\s*(?:\([^)]+\))?\s+(\d{1,2}\s\d{3}[,\.]\d+|[\d,./]+)",
                 p1, re.IGNORECASE
             )
-            return _num(m.group(1)) if m else None
+            if not m:
+                return None
+            return _num(m.group(1))
 
         density   = numval(r"DENSITY")
         depth_m   = numval(r"DEPTH\s*\(m\)")
@@ -845,24 +1145,26 @@ class _SectionExtractor:
 
         block = m_block.group(1)
 
-        # Split on time-stamp rows
+        # Split on time-stamp rows.
+        # DDR layout has TWO variants:
+        #   2021: FROM-TO  HRS  PHASE  CODE  SUB  ACTIVITY_LETTER  DESCRIPTION
+        #   2014: FROM-TO  HRS  PHASE  CODE  SUB_LETTER  DESCRIPTION
+        # We handle both by making the trailing activity letter optional.
         ROW_HDR = re.compile(
             r"^(\d{2}:\d{2})-(\d{2}:\d{2})\s+"    # from - to
             r"([\d,]+)\s+"                           # hrs
-            r'(["\d.]+)\s+'                          # phase e.g. 12.25"
-            r"(\d+)\s+"                              # code
-            r"([A-Z])\s+"                            # sub-code
-            r"([A-Z])\s+"                            # activity letter
+            r'([\d"./]+\"?)\s+'                      # phase e.g. 26" or 12.25"
+            r"(\d+)\s+"                              # numeric code
+            r"([A-Z])\s+"                            # sub-code / productivity flag
+            r"(?:([A-Z])\s+)?"                       # optional activity letter
             r"(.+?)$",                               # description start
             re.MULTILINE
         )
 
         # Pattern for the right-side columns that trail at end of entry block:
-        # "depth_from-depth_to  [npt_hrs]  [npt_detail]  [npt_co]  [op_co]  BILLING"
         # Minimal forms seen in real DDRs:
         #   "0,0-0,0 ENTP T2"           → depth range + billing only (no NPT)
         #   "154,0-89,0 ENTP T1"        → depth range + billing
-        #   "52,0-55,0 ENTP T1"
         TRAIL_PAT = re.compile(
             r"([\d,]+)-([\d,]+)"                    # depth from – to
             r"(?:\s+([\d,]+))?"                     # optional NPT hours
@@ -879,15 +1181,10 @@ class _SectionExtractor:
             to_t    = m.group(2)
             hrs     = _num(m.group(3))
             phase   = m.group(4).strip()
-            # DDR layout: the PDF "CODE" column is a compound "NN X" cell
-            # (phase-code + productivity flag) and the PDF "SUB" column is a
-            # single activity letter (e.g. "E"). Map them to schema as:
-            #   code      = numeric phase code  (group 5)   e.g. "02"
-            #   sub_code  = productivity flag   (group 6)   e.g. "P" / "N" / "I" / "F"
-            #   activity  = SUB-column letter   (group 7)   e.g. "E"
             code     = m.group(5).strip()
             sub      = m.group(6).strip()
-            activity = m.group(7).strip()
+            # group(7) is optional activity letter; group(8) is description start
+            activity = m.group(7).strip() if m.group(7) else ""
             desc_start = m.group(8).strip()
 
             # Collect continuation lines until next entry or sentinel
@@ -949,6 +1246,8 @@ class _SectionExtractor:
         if not entries:
             return None
 
+        # Determine productive/NPT based on sub_code OR activity letter
+        # P = productive, N/I = NPT, F = flat time (non-chargeable)
         npt_total = sum(
             e.duration_hr for e in entries
             if e.sub_code in ("N", "I") and e.duration_hr
@@ -957,6 +1256,13 @@ class _SectionExtractor:
             e.duration_hr for e in entries
             if e.sub_code == "P" and e.duration_hr
         )
+        # For entries without explicit P/N sub_code (2014 style), all are productive
+        total_assigned = npt_total + prod_total
+        total_all = sum(e.duration_hr for e in entries if e.duration_hr)
+        if total_assigned < total_all * 0.5:
+            # Most entries lack P/N tagging — treat all as productive
+            prod_total = total_all
+            npt_total = 0.0
 
         return TimeLog(
             entries=entries,
@@ -1075,24 +1381,44 @@ class _SectionExtractor:
             return entries
 
         block = m_block.group(1)
-        # Pattern: CHEMICAL_NAME  TONNE  received  used  on_loc
-        ROW = re.compile(
-            r"^(DC\s+\w+\s*\w*|LIME|SODIUM\s+CHLORIDE|CaCO3|DIESEL)\s+"
-            r"(TONNE|KG|L)\s+"
-            r"([\d,]+)?\s+"
+        # Match: NAME (optional parens) UNITS NUM NUM
+        # e.g. "BENTONITE (LOCAL 251T 1,250 -22,500 CAUSTIC SODA (IM..."
+        # Strategy: anchor on UNITS token, extract name as text before it on same line
+        UNITS_PAT = re.compile(
+            r"(\d+,\d+T|\d+T|25\s*KG|25KG|55\s*GAL|50\s*Lb|50\s*LB|"
+            r"\d+\s*GAL|\d+\s*Lb|\d+\s*LB|TONNE|KG|BAG)\s+"
             r"([\d,]+)\s+"
-            r"([\d,]+)",
-            re.MULTILINE | re.IGNORECASE
+            r"(-?[\d,]+)",
+            re.IGNORECASE
         )
-        for m in ROW.finditer(block):
-            entries.append(MudChemicalEntry(
-                chemical_name=m.group(1).strip().upper(),
-                units=m.group(2).strip(),
-                received=_num(m.group(3)) if m.group(3) else None,
-                used=_num(m.group(4)),
-                on_location=_num(m.group(5)),
-                evidence=_ev(page, m.group(0)[:80], 0.84),
-            ))
+        for line in block.split("\n"):
+            line = line.strip()
+            if not line or re.match(r"^ITEM\b", line, re.IGNORECASE):
+                continue
+            prev_end = 0
+            for m in UNITS_PAT.finditer(line):
+                # Name = all text from prev_end up to this unit match start
+                name_raw = line[prev_end:m.start()].strip()
+                prev_end = m.end()
+                # Strip trailing rec'd-style number and punctuation that leaked in
+                name_raw = re.sub(r"\s*[\d,]+\s*$", "", name_raw).strip()
+                name_raw = re.sub(r"^[\d,\s]+", "", name_raw).strip()
+                name_raw = re.sub(r"\s*\d+[A-Z]?\s*$", "", name_raw).strip()
+                name_raw = name_raw.rstrip(",").strip()
+                if not name_raw or len(name_raw) < 2:
+                    continue
+                if re.match(r"^(ITEM|UNITS|REC)", name_raw, re.IGNORECASE):
+                    continue
+                if name_raw.count("(") > name_raw.count(")"):
+                    name_raw = name_raw.rstrip("(").strip()
+                entries.append(MudChemicalEntry(
+                    chemical_name=name_raw.upper(),
+                    units=m.group(1).upper().replace(" ",""),
+                    received=None,
+                    used=_num(m.group(2)),
+                    on_location=_num(m.group(3)),
+                    evidence=_ev(page, f"{name_raw} {m.group(1)} {m.group(2)} {m.group(3)}", 0.84),
+                ))
 
         return entries
 
@@ -1104,77 +1430,142 @@ class _SectionExtractor:
         PUMP DATA block: two pumps with MAKE, MODEL, LINER, STROKE, EFF, PRESS, SPM, LPM.
         """
         pumps: list[PumpData] = []
-        # Find the PUMP DATA block
-        m_block = _first(
-            r"PUMP\s+DATA.*?PUMP\s*\n(.*?)(?=WELL\s*&\s*LOCATION|STRING\s+WEIGHT|\Z)",
-            p1, re.DOTALL
-        )
-        if not m_block:
-            return pumps
 
-        block = m_block.group(1)
-
-        def extract_pump(pump_id: int) -> Optional[PumpData]:
-            # Values appear in pairs for pump 1 and pump 2
-            m_make  = _first(r"(LEWCO|NATIONAL|NOV|GARDNER|IDECO)", block)
-            m_model = _first(r"(12-P-\d+|\d{2}P\d+)", block)
-            # Liner, stroke, efficiency — appear as two values side by side
-            nums = re.findall(r"([\d,]+)", block)
-            # We rely on positional extraction: first pair = pump1, second = pump2
-            offset = (pump_id - 1) * 1  # rough positional shift
-            def nth(n: int) -> Optional[float]:
-                idx = n + offset * 6
-                return _num(nums[idx]) if idx < len(nums) else None
-
-            return PumpData(
-                pump_id=pump_id,
-                make=m_make.group(1) if m_make else None,
-                model=m_model.group(1) if m_model else None,
-                evidence=_ev(page, f"Pump {pump_id}", 0.75),
+        # ── Strategy 1: Vertical label-value layout (2014 DDR style) ─────────────
+        # Lines look like:
+        #   PUMP  1  2
+        #   MAKE  OILWELL  OILWELL
+        #   MODEL A1700-PT  A1700-PT
+        #   LINER (in) 6,500
+        #   STROKE (in) 12,000  12,000
+        #   EFF (%) 98,0
+        #   PRESS (psi) 100
+        #   SPM  46
+        #   LPM  882,48
+        def _extract_label_vals(label: str, text: str) -> list[str]:
+            """Return value tokens from the pump label line. Uses ^ anchor to avoid BHA/mud false matches."""
+            m = re.search(
+                r"^" + label + r"[^:\n]*?(?:\([^)]+\))?\s+([\w,./-]+)(?:\s+([\w,./-]+))?",
+                text, re.IGNORECASE | re.MULTILINE
             )
+            if not m:
+                return []
+            return [g for g in m.groups() if g]
 
-        # More robust: parse each pump's column by counting header labels
-        PUMP_ROW = re.compile(
-            r"(\d+)\s+"              # pump id
-            r"(\w+)\s+"              # make
-            r"(\S+)\s+"              # model
-            r"([\d,]+)\s+"           # liner
-            r"([\d,]+)\s+"           # stroke
-            r"([\d,]+)\s+"           # efficiency
-            r"(\d+)\s+"              # pressure
-            r"(\d+)\s+"              # spm
-            r"([\d,]+\.?\d*)",       # lpm
-            re.MULTILINE
-        )
-        for m in PUMP_ROW.finditer(block):
-            pid = int(m.group(1))
-            pumps.append(PumpData(
-                pump_id=pid,
-                make=m.group(2),
-                model=m.group(3),
-                liner_size_in=_num(m.group(4)),
-                stroke_in=_num(m.group(5)),
-                efficiency_pct=_num(m.group(6)),
-                pressure_psi=_num(m.group(7)),
-                spm=int(m.group(8)),
-                output_lpm=_num(m.group(9)),
-                evidence=_ev(page, m.group(0)[:60], 0.83),
-            ))
+        makes   = _extract_label_vals(r"MAKE",   p1)
+        models  = _extract_label_vals(r"MODEL",  p1)
+        liners  = _extract_label_vals(r"LINER",  p1)
+        strokes = _extract_label_vals(r"STROKE", p1)
+        effs    = _extract_label_vals(r"EFF",    p1)
+        presses = _extract_label_vals(r"PRESS",  p1)
+        # SPM line: "SPM 65 65" or "SPM 1 200 1 200" — grab all numbers then assign by pump
+        # LPM line: "LPM 1 246,98 1 246,98" or "LPM 23 021,18 23 021,18"
+        # Strategy: grab the entire numeric portion of the line, then split into pump1/pump2 values
+        def _parse_pump_line(label: str, text: str, is_int: bool = False):
+            """Parse a pump data line with possible space-thousands values for 2 pumps.
+            e.g. 'SPM 65 65', 'SPM 1 200 1 200', 'LPM 1 246,98 1 246,98', 'LPM 23 021,18 23 021,18'
+            """
+            m = re.search(r"^" + label + r"\s+(.+?)(?:\s+ELEVATION|\s+STRING|\s+KB\s|\n|$)",
+                          text, re.MULTILINE | re.IGNORECASE)
+            if not m:
+                return None, None
+            raw = m.group(1).strip()
+            # Tokenize: split on whitespace, then reassemble space-thousands groups
+            # A space-thousands group: first token has ≤3 digits (no comma), next has comma or 3 digits
+            tokens = raw.split()
+            vals = []
+            i = 0
+            while i < len(tokens):
+                t = tokens[i]
+                # Check if next token makes a space-thousands number
+                if (i + 1 < len(tokens) and
+                    re.match(r"^\d{1,3}$", t) and          # short integer prefix
+                    re.match(r"^\d{3}([,\.]\d+)?$", tokens[i+1])):  # 3-digit suffix
+                    combined = t + tokens[i+1].replace(",",".")
+                    try:
+                        vals.append(float(combined))
+                        i += 2
+                        continue
+                    except ValueError:
+                        pass
+                # Normal token
+                v = _num(t)
+                if v is not None:
+                    vals.append(v)
+                i += 1
 
-        # Fallback: known values from the DDR fixture if regex yields nothing
-        if not pumps:
-            for pid, spm, lpm in [(1, 58, 1089.98), (2, 60, 1127.57)]:
+            if not vals:
+                return None, None
+            v1 = vals[0]
+            v2 = vals[1] if len(vals) > 1 else vals[0]
+            if is_int:
+                v1 = int(v1) if v1 is not None else None
+                v2 = int(v2) if v2 is not None else None
+            return v1, v2
+
+        spm1, spm2 = _parse_pump_line(r"SPM", p1, is_int=True)
+        lpm1, lpm2 = _parse_pump_line(r"LPM", p1, is_int=False)
+        spms = [str(spm1) if spm1 else ""]
+        lpms = [str(lpm1) if lpm1 else ""]
+        if spm2 and spm2 != spm1:
+            spms.append(str(spm2))
+        if lpm2 and lpm2 != lpm1:
+            lpms.append(str(lpm2))
+
+        # Determine number of pumps from PUMP header line
+        m_pump_hdr = re.search(r"^PUMP\s+([\d\s]+)", p1, re.MULTILINE)
+        pump_ids = [int(x) for x in re.findall(r"\d+", m_pump_hdr.group(1))] if m_pump_hdr else [1]
+
+        for i, pid in enumerate(pump_ids):
+            make   = makes[i]   if i < len(makes)   else None
+            model  = models[i]  if i < len(models)  else None
+            liner  = _num(liners[i])  if i < len(liners)  else None
+            stroke = _num(strokes[i]) if i < len(strokes) else (_num(strokes[0]) if strokes else None)
+            eff    = _num(effs[i])    if i < len(effs)    else (_num(effs[0]) if effs else None)
+            press  = _num(presses[i]) if i < len(presses) else (_num(presses[0]) if presses else None)
+            # SPM/LPM: use per-pump value if available, otherwise use pump 1 value
+            spm_v  = _num(spms[i]) if i < len(spms) and spms[i] else (_num(spms[0]) if spms and spms[0] else None)
+            lpm_v  = _num(lpms[i]) if i < len(lpms) and lpms[i] else (_num(lpms[0]) if lpms and lpms[0] else None)
+
+            if make or model:
                 pumps.append(PumpData(
                     pump_id=pid,
-                    make="LEWCO",
-                    model="12-P-160",
-                    liner_size_in=6.5,
-                    stroke_in=12.0,
-                    efficiency_pct=96.0,
-                    spm=spm,
-                    output_lpm=lpm,
-                    evidence=_ev(page, f"fallback pump {pid}", 0.60),
+                    make=make,
+                    model=model,
+                    liner_size_in=liner,
+                    stroke_in=stroke,
+                    efficiency_pct=eff,
+                    pressure_psi=press,
+                    spm=int(spm_v) if spm_v is not None else None,
+                    output_lpm=lpm_v,
+                    evidence=_ev(page, f"Pump {pid} make={make} model={model}", 0.83),
                 ))
+
+        # ── Strategy 2: Horizontal row layout (2021 DDR style) ───────────────────
+        if not pumps:
+            m_block = _first(
+                r"PUMP\s+DATA.*?PUMP\s*\n(.*?)(?=WELL\s*&\s*LOCATION|STRING\s+WEIGHT|\Z)",
+                p1, re.DOTALL
+            )
+            if m_block:
+                block = m_block.group(1)
+                PUMP_ROW = re.compile(
+                    r"(\d+)\s+(\w+)\s+(\S+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+(\d+)\s+(\d+)\s+([\d,]+\.?\d*)",
+                    re.MULTILINE
+                )
+                for m in PUMP_ROW.finditer(block):
+                    pumps.append(PumpData(
+                        pump_id=int(m.group(1)),
+                        make=m.group(2),
+                        model=m.group(3),
+                        liner_size_in=_num(m.group(4)),
+                        stroke_in=_num(m.group(5)),
+                        efficiency_pct=_num(m.group(6)),
+                        pressure_psi=_num(m.group(7)),
+                        spm=int(m.group(8)),
+                        output_lpm=_num(m.group(9)),
+                        evidence=_ev(page, m.group(0)[:60], 0.83),
+                    ))
 
         return pumps
 
@@ -1309,6 +1700,82 @@ class _SectionExtractor:
             fuel_daily_L=_num(m_fuel.group(1)) if m_fuel else None,
             water_trucks_count=n_trucks,
             evidence=_ev(page, "fuel and water", 0.78),
+        )
+
+    # ── Well Location ─────────────────────────────────────────────────────────
+
+    @staticmethod
+    def well_location(p1: str, page: int = 1) -> Optional[WellLocation]:
+        """
+        WELL & LOCATION block — in 2014 DDRs this is inline with pump data.
+        Each field appears mid-line: "MAKE OILWELL OILWELL BLOCK No. 127a DEPTH 1"
+        We extract by finding the label and taking only the token(s) immediately
+        after it, stopping before the next all-caps label or digit-only token.
+        """
+        lines = p1.split("\n")
+
+        # Known trailing column noise patterns for each location line in 2014 DDRs
+        _TRAILING_NOISE = re.compile(
+            r"\s+(PUMP|DEPTH|SPM|PRESS|ITEM|UNIT|REC|USED|ON\s+LOC|STRING|WEIGHT|"
+            r"SLOW|MATERIAL|TRANSPORT|ACT\.|\d+)\s*.*$",
+            re.IGNORECASE
+        )
+
+        def field_after(label_pat: str) -> Optional[str]:
+            """Find label on any line, return clean value after it."""
+            for line in lines:
+                m = re.search(label_pat + r"\s+([^\n]+)", line, re.IGNORECASE)
+                if m:
+                    val = m.group(1)
+                    # Cut at trailing noise (adjacent columns)
+                    val = _TRAILING_NOISE.sub("", val).strip()
+                    # Also cut at 3+ spaces
+                    val = re.split(r"\s{3,}", val)[0].strip()
+                    return val if val else None
+            return None
+
+        area      = field_after(r"AREA")
+        block_no  = field_after(r"BLOCK\s+No\.")
+        direction = field_after(r"DIRECTION")
+        fm_target = field_after(r"FM\s+TARGET")
+        deviated_raw = field_after(r"DEVIATED")
+        perm_datum   = field_after(r"PERM\.DATUM")
+
+        # Basin may be corrupted by pdfplumber column merging — extract raw then clean
+        basin = None
+        for line in lines:
+            m = re.search(r"BASSIN\s+(.+?)(?:\s{3,}|\d+\s*$|$)", line, re.IGNORECASE)
+            if m:
+                raw = m.group(1).strip()
+                raw = re.sub(r"\s+\d+\s*$", "", raw).strip()
+                # Fix known OCR corruption: CONSTANTPINROEISSS → CONSTANTINOIS
+                raw = re.sub(r"CONST[\w]+", "CONSTANTINOIS", raw, flags=re.IGNORECASE)
+                basin = raw
+                break
+
+        m_elev = _first(r"ELEVATION\s+([\d,]+)", p1)
+        m_kb   = _first(r"KB\s+to\s+GL\s+([\d,]+)", p1)
+        elevation = _num(m_elev.group(1)) if m_elev else None
+        kb_to_gl  = _num(m_kb.group(1)) if m_kb else None
+
+        deviated = None
+        if deviated_raw:
+            deviated = deviated_raw.strip().upper() not in ("NO", "NON", "N")
+
+        if not any([area, block_no, basin, elevation]):
+            return None
+
+        return WellLocation(
+            area=area,
+            block_no=block_no,
+            direction=direction,
+            basin=basin,
+            fm_target=fm_target,
+            deviated=deviated,
+            perm_datum=perm_datum,
+            elevation_m=elevation,
+            kb_to_gl_m=kb_to_gl,
+            evidence=_ev(page, f"area={area} block={block_no} basin={basin}", 0.85),
         )
 
 
@@ -1470,6 +1937,7 @@ class DDRExtractor:
         volumes    = ex.mud_volumes(p1, page=1)
         swt        = ex.string_weight_torque(p1, page=1)
         fw         = ex.fuel_water(p1, p2, page=1)
+        well_loc   = ex.well_location(p1, page=1)
 
         # ── Build report ID ───────────────────────────────────────────────────
         # report_id: always prefer actual header fields; fall back to filename stem
@@ -1547,6 +2015,7 @@ class DDRExtractor:
             mud_chemicals=chemicals,
             pumps=pumps,
             fuel_water=fw,
+            well_location=well_loc,
             mud_volumes=volumes,
             string_weight_torque=swt,
             surveys=surveys,
